@@ -3,8 +3,73 @@ from typing import Optional, Tuple
 from utils.pos_embed import VisionRotaryEmbeddingFast
 import torch
 from torch import nn
+import torch.nn.functional as F
+
 
 from timm.models.vision_transformer import PatchEmbed
+from math import sqrt
+
+
+def apply_lora_to_vit(
+        model: nn.Module, 
+        r: int = 8, 
+        alpha: float = 16.0, 
+        lora_dropout: float = 0.0, 
+        target_attention: bool = True, 
+        target_mlp: bool = False,
+) -> nn.Module:
+    """
+    Replace selected nn.Linear layers in ViT with with LoRALinear
+    """
+
+    for layer in model.encoder.layers:
+        if target_attention:
+            layer.self_attn.qkv = LoRALinear(
+                layer.self_attn.qkv, 
+                r=r,
+                alpha=alpha,
+                dropout=lora_dropout,
+            ) 
+            layer.self_attn.proj = LoRALinear(
+                layer.self_attn.proj,
+                r=r,
+                alpha=alpha,
+                dropout=lora_dropout,
+            )
+
+        if target_mlp:
+            layer.linear1 = LoRALinear(
+                layer.linear1,
+                r=r,
+                alpha=alpha,
+                dropout=lora_dropout,
+            )
+            layer.linear2 = LoRALinear(
+                layer.linear2,
+                r=r,
+                alpha=alpha,
+                dropout=lora_dropout,
+            )
+
+    return model
+
+def freeze_all_parameters(model: nn.Module) -> None:
+    for p in model.parameters():
+        p.requires_grad = False
+
+def unfreeze_lora_parameters(model: nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, LoRALinear):
+            module.lora_A.requires_grad = True
+            module.lora_B.requires_grad = True
+
+def optionally_unfreeze_task_tokens(model: nn.Module, train_task_tokens: bool = False) -> None:
+    if train_task_tokens:
+        model.task_token_embed.weight.requires_grad = True
+
+
+def get_trainable_parameters(model: nn.Module):
+    return [p for p in model.parameters() if p.requires_grad]
 
 class MultiHeadSelfAttention(nn.Module):
     def __init__(
@@ -71,6 +136,59 @@ class MultiHeadSelfAttention(nn.Module):
         context = self.proj(context)
         context = self.proj_dropout(context)
         return context
+
+class LoRALinear(nn.Module):
+    """
+    Wrap a frozen linear layer with trainable low-rank
+    """
+    def __init__(
+            self, 
+            base_linear: nn.Linear,
+            r: int = 8,
+            alpha: float = 16.0,
+            dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+
+        if r <= 0:
+            raise ValueError("LoRA rank r  must be > 0")
+        
+        self.in_features = base_linear.in_features
+        self.out_features = base_linear.out_features
+        self.r = r
+        self.alpha = alpha
+        self.scaling = alpha / r
+
+        # frozen base wieghts
+        self.weight = nn.Parameter(base_linear.weight.data.clone(), requires_grad=False)
+        if base_linear.bias is not None:
+            self.bias = nn.Parameter(base_linear.bias.data.clone(), requires_grad=False)
+        else:
+            self.bias = None
+
+        self.lora_dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        self.lora_A = nn.Parameter(torch.zeros(r, self.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(self.out_features, r))
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # initializations
+        nn.init.kaiming_uniform_(self.lora_A, a=sqrt(5))
+        nn.init.zeros_(self.lora_B)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight.to(device=x.device, dtype=x.dtype)
+        bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+        lora_A = self.lora_A.to(device=x.device, dtype=x.dtype)
+        lora_B = self.lora_B.to(device=x.device, dtype=x.dtype)
+
+        base_out = F.linear(x, weight, bias)
+
+        delta_w = torch.matmul(lora_B, lora_A)  
+        lora_out = F.linear(self.lora_dropout(x), delta_w, bias=None)
+
+        return base_out + self.scaling * lora_out
 
 
 class ARCTransformerEncoderLayer(nn.Module):

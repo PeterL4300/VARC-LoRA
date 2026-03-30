@@ -16,6 +16,10 @@ from utils.load_model import load_model_only, load_optimizer
 from src.ARC_loader import build_dataloaders, IGNORE_INDEX
 from utils.eval_utils_ttt import generate_predictions, get_eval_rot_transform_resolver
 
+from src.ARC_ViT import apply_lora_to_vit, freeze_all_parameters, unfreeze_lora_parameters, get_trainable_parameters
+
+from pathlib import Path
+
 
 def _format_eta(seconds: float) -> str:
     total_seconds = int(max(seconds, 0))
@@ -60,7 +64,7 @@ def ttt_once(model, device, distributed, rank, train_loader, train_sampler, eval
                 optimizer.zero_grad(set_to_none=True)
                 
                 # Use automatic mixed precision
-                with autocast(device_type=autocast_device_type, enabled=scaler.is_enabled()):
+                with autocast(device_type=autocast_device_type, enabled=False):
                     logits = model(inputs, task_ids, attention_mask=attention_mask)
                     num_colors = logits.size(1)
                     logits_flat = logits.permute(0, 2, 3, 1).reshape(-1, num_colors)
@@ -88,7 +92,7 @@ def ttt_once(model, device, distributed, rank, train_loader, train_sampler, eval
                 
                 # Unscale gradients before clipping
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(get_trainable_parameters(model), args.max_grad_norm)
                 
                 # Optimizer step with scaler
                 scaler.step(optimizer)
@@ -160,6 +164,15 @@ def ttt_once(model, device, distributed, rank, train_loader, train_sampler, eval
         if distributed and dist.is_initialized():
             dist.barrier()
 
+    save_dir = Path("/content/drive/MyDrive/adapted_task_weights")
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    task_name = Path(args.train_split).name
+    save_path = save_dir / f"{task_name}_attempt_{cur_attempt_idx}.pt"
+
+    torch.save(model.state_dict(), save_path)
+    print(f"Saved adapted weights to {save_path}")
+
     if distributed and dist.is_initialized():
         dist.destroy_process_group()
 
@@ -198,9 +211,21 @@ def train(args: argparse.Namespace) -> None:
     model_original = load_model_only(
         args=args, train_dataset=train_dataset, device=device, distributed=distributed, rank=rank, local_rank=local_rank
     )
+
+    model = apply_lora_to_vit(
+        model_original,
+        r=8,
+        alpha=16.0,
+        lora_dropout=0.0,
+        target_attention=True,
+        target_mlp=False,
+    )
+
+    freeze_all_parameters(model)
+    unfreeze_lora_parameters(model)
     
     for attempt_idx in range(args.ttt_num_each):
-        model = deepcopy(model_original)
+        model = deepcopy(model)
         print(f"Starting test-time training attempt {attempt_idx + 1}/{args.ttt_num_each}...")
         ttt_once(model=model, device=device, distributed=distributed, rank=rank,
                 train_loader=train_loader, train_sampler=train_sampler,
